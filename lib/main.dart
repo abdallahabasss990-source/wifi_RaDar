@@ -143,13 +143,13 @@ class _ScannerScreenState extends State<ScannerScreen> {
       ),
     };
 
-    if (mounted) {
-      setState(() => _devices = found.values.toList());
-    }
+    if (mounted) setState(() => _devices = found.values.toList());
 
     try {
-      await _runNetworkDiscovery(subnet, localIp, found)
-          .timeout(const Duration(seconds: 5));
+      await Future.wait([
+        _multicastDiscovery(subnet, localIp, found),
+        _unicastScan(subnet, localIp, found),
+      ]).timeout(const Duration(seconds: 5));
     } catch (_) {}
 
     final sortedList = found.values.toList()
@@ -164,7 +164,72 @@ class _ScannerScreenState extends State<ScannerScreen> {
     }
   }
 
-  Future<void> _runNetworkDiscovery(
+  /// البث الجماعي (SSDP + mDNS) الذي يرد عليه ويندوز تلقائياً حتى مع جدار الحماية
+  Future<void> _multicastDiscovery(
+      String subnet, String localIp, Map<String, NetworkDevice> found) async {
+    RawDatagramSocket? mSocket;
+    try {
+      mSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      mSocket.broadcastEnabled = true;
+
+      mSocket.listen((event) {
+        if (event == RawSocketEvent.read) {
+          final dg = mSocket?.receive();
+          if (dg != null) {
+            final ip = dg.address.address;
+            if (ip.startsWith('$subnet.') &&
+                ip != localIp &&
+                !ip.endsWith('.1') &&
+                !found.containsKey(ip)) {
+              final text = String.fromCharCodes(dg.data);
+              final isWin = text.contains('Windows') ||
+                  text.contains('Microsoft') ||
+                  text.contains('UPnP');
+              found[ip] = NetworkDevice(
+                ip: ip,
+                name: isWin ? 'كمبيوتر / لابتوب Windows' : 'جهاز ذكي (Multicast)',
+                info: 'اكتشاف بث جماعي',
+                isMe: false,
+                isRouter: false,
+                isLaptop: isWin,
+              );
+            }
+          }
+        }
+      });
+
+      const ssdpPayload = 'M-SEARCH * HTTP/1.1\r\n'
+          'HOST: 239.255.255.250:1900\r\n'
+          'MAN: "ssdp:discover"\r\n'
+          'MX: 2\r\n'
+          'ST: ssdp:all\r\n\r\n';
+
+      final mdnsQuery = Uint8List.fromList([
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x09, 0x5f, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x73, 0x07, 0x5f,
+        0x64, 0x6e, 0x73, 0x2d, 0x73, 0x64, 0x04, 0x5f, 0x75, 0x64, 0x70, 0x05,
+        0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x00, 0x00, 0x0c, 0x00, 0x01
+      ]);
+
+      final ssdpAddr = InternetAddress('239.255.255.250');
+      final mdnsAddr = InternetAddress('224.0.0.251');
+      final broadcastAddr = InternetAddress('$subnet.255');
+
+      for (int k = 0; k < 3; k++) {
+        mSocket.send(ssdpPayload.codeUnits, ssdpAddr, 1900);
+        mSocket.send(mdnsQuery, mdnsAddr, 5353);
+        mSocket.send(ssdpPayload.codeUnits, broadcastAddr, 1900);
+        await Future.delayed(const Duration(milliseconds: 350));
+      }
+      await Future.delayed(const Duration(milliseconds: 800));
+    } catch (_) {
+    } finally {
+      mSocket?.close();
+    }
+  }
+
+  /// الفحص المباشر للمنافذ واستعلام NetBIOS القياسي
+  Future<void> _unicastScan(
       String subnet, String localIp, Map<String, NetworkDevice> found) async {
     RawDatagramSocket? udp;
     try {
@@ -198,18 +263,16 @@ class _ScannerScreenState extends State<ScannerScreen> {
       });
 
       for (int i = 1; i <= 254; i++) {
-        final target = InternetAddress('$subnet.$i');
-        udp.send(nbnsQuery, target, 137);
-        udp.send(const [0x00], target, 5353);
+        udp.send(nbnsQuery, InternetAddress('$subnet.$i'), 137);
       }
-      await Future.delayed(const Duration(milliseconds: 450));
+      await Future.delayed(const Duration(milliseconds: 400));
     } catch (_) {
     } finally {
       udp?.close();
     }
 
-    const ports = [445, 135, 139, 80, 443, 62078, 5353, 8080];
-    const batchSize = 24;
+    const ports = [445, 135, 139, 80, 443, 62078, 5353, 8080, 3389, 5357];
+    const batchSize = 32;
 
     for (int start = 1; start <= 254; start += batchSize) {
       final end = (start + batchSize - 1).clamp(1, 254);
@@ -226,11 +289,12 @@ class _ScannerScreenState extends State<ScannerScreen> {
               final socket = await Socket.connect(
                 ip,
                 port,
-                timeout: const Duration(milliseconds: 220),
+                timeout: const Duration(milliseconds: 200),
               );
               socket.destroy();
               sw.stop();
-              final isWin = port == 445 || port == 135 || port == 139;
+              final isWin =
+                  port == 445 || port == 135 || port == 3389 || port == 5357;
               found[ip] = NetworkDevice(
                 ip: ip,
                 name: isWin ? 'كمبيوتر / لابتوب' : 'جهاز متصل',
