@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 void main() {
@@ -31,20 +32,18 @@ class WifiRadarApp extends StatelessWidget {
 class NetworkDevice {
   final String ip;
   final String name;
-  final String mac;
-  final String vendor;
+  final String info;
   final bool isMe;
   final bool isRouter;
-  final int pingMs;
+  final bool isLaptop;
 
   const NetworkDevice({
     required this.ip,
     required this.name,
-    required this.mac,
-    required this.vendor,
+    required this.info,
     required this.isMe,
     required this.isRouter,
-    required this.pingMs,
+    required this.isLaptop,
   });
 }
 
@@ -59,7 +58,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
   List<NetworkDevice> _devices = [];
   final Map<String, String> _customNames = {};
   bool _isScanning = false;
-  double _progress = 0.0;
   String _myIp = 'جاري التعرف...';
 
   @override
@@ -74,8 +72,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
         type: InternetAddressType.IPv4,
         includeLinkLocal: false,
       );
-      for (var interface in interfaces) {
-        for (var addr in interface.addresses) {
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
           if (!addr.isLoopback &&
               (addr.address.startsWith('192.168.') ||
                   addr.address.startsWith('10.') ||
@@ -88,96 +86,93 @@ class _ScannerScreenState extends State<ScannerScreen> {
     return null;
   }
 
-  /// التعرف المحلي السريع على الشركة المصنعة من أول 3 أجزاء في الـ MAC
-  static String _guessVendor(String mac) {
-    if (mac.length < 8) return '';
-    final prefix = mac.substring(0, 8).toUpperCase();
-    const ouiMap = {
-      '00:1A:11': 'Google',
-      '3C:5A:B4': 'Google',
-      'F4:F5:D8': 'Google',
-      '00:17:F2': 'Apple',
-      '28:CF:E9': 'Apple',
-      '3C:22:FB': 'Apple',
-      'A4:83:E7': 'Apple',
-      'F0:18:98': 'Apple',
-      '00:1B:63': 'Apple',
-      '00:1E:C2': 'Apple',
-      '00:21:6A': 'Intel (لابتوب)',
-      '00:1E:64': 'Intel (لابتوب)',
-      '34:13:E8': 'Intel (لابتوب)',
-      '48:51:B7': 'Intel (لابتوب)',
-      '80:86:F2': 'Intel (لابتوب)',
-      'A4:34:D9': 'Intel (لابتوب)',
-      'D8:FC:93': 'Intel (لابتوب)',
-      'E8:B1:FC': 'Intel (لابتوب)',
-      '00:E0:4C': 'Realtek (لابتوب/كمبيوتر)',
-      '52:54:00': 'جهاز افتراضي (VM)',
-      '00:50:56': 'VMware',
-      '08:00:27': 'VirtualBox',
-      'B8:27:EB': 'Raspberry Pi',
-      'DC:A6:32': 'Raspberry Pi',
-      '00:1A:79': 'Samsung',
-      '24:4B:81': 'Samsung',
-      '50:01:BB': 'Samsung',
-      '8C:77:12': 'Samsung',
-      'BC:14:85': 'Samsung',
-      'CC:07:AB': 'Samsung',
-      '64:CC:2E': 'Xiaomi',
-      '78:11:DC': 'Xiaomi',
-      'F8:A4:5F': 'Xiaomi',
-      '00:9E:C8': 'Xiaomi',
-      '28:6C:07': 'Xiaomi',
-      '00:E0:FC': 'Huawei',
-      '24:09:95': 'Huawei',
-      '48:46:FB': 'Huawei',
-      '70:72:3C': 'Huawei',
-      'C8:D1:5E': 'Huawei',
-      '18:D6:C7': 'TP-Link',
-      '50:C7:BF': 'TP-Link',
-      'B0:BE:76': 'TP-Link',
-      'C0:25:E9': 'TP-Link',
-    };
-    if (ouiMap.containsKey(prefix)) return ouiMap[prefix]!;
-    // البت الثاني في البايت الأول إذا كان 2 أو 6 أو A أو E يعني MAC عشوائي (هاتف حديث)
-    if (prefix.length >= 2) {
-      final secondChar = prefix[1];
-      if (secondChar == '2' ||
-          secondChar == '6' ||
-          secondChar == 'A' ||
-          secondChar == 'E') {
-        return 'هاتف ذكي (MAC خاص)';
+  /// استخراج اسم جهاز الويندوز من رد حزمة NetBIOS (منفذ 137)
+  static String? _parseNetBiosName(Uint8List data) {
+    try {
+      if (data.length < 57) return null;
+      final numNames = data[56];
+      int offset = 57;
+      for (int i = 0; i < numNames; i++) {
+        if (offset + 18 > data.length) break;
+        final nameBytes = data.sublist(offset, offset + 15);
+        final suffix = data[offset + 15];
+        final flags = (data[offset + 16] << 8) | data[offset + 17];
+        final isGroup = (flags & 0x8000) != 0;
+        if (suffix == 0x00 && !isGroup) {
+          final name = String.fromCharCodes(nameBytes).trim();
+          if (name.isNotEmpty) return name;
+        }
+        offset += 18;
       }
-    }
-    return '';
+    } catch (_) {}
+    return null;
   }
 
-  /// تشغيل الفحص بالكامل في معالج خلفي معزول (Isolate) لعدم تأثر الفريمات أو الرامات
-  static Future<List>> _stealthScanWorker(
-      String localIp) async {
+  /// الفحص الشامل في خيط معزول (Isolate) لعدم استهلاك الرامات أو التأثير على الفريمات
+  static Future<List>> _scanWorker(String localIp) async {
     final subnet = localIp.substring(0, localIp.lastIndexOf('.'));
-    final aliveIps = <String, int>{localIp: 0, '$subnet.1': 1};
+    final found = <String, Map<String, dynamic>>{
+      localIp: {
+        'ip': localIp,
+        'name': 'هاتفك الحالي',
+        'info': 'هذا الجهاز',
+        'isMe': true,
+        'isRouter': false,
+        'isLaptop': false,
+      },
+      '$subnet.1': {
+        'ip': '$subnet.1',
+        'name': 'الراوتر الرئيسي (Gateway)',
+        'info': 'بوابة الشبكة',
+        'isMe': false,
+        'isRouter': true,
+        'isLaptop': false,
+      },
+    };
 
-    // 1. إرسال نبضات اكتشاف ARP/UDP خفيفة على دفعات صغيرة (1 بايت) لإجبار كارت الواي فاي على تحديث جدول ARP
+    // 1. إرسال استعلام NetBIOS Node Status الحقيقي لكل الشبكة (يصطاد ويندوز واللابتوب الصامت)
+    RawDatagramSocket? nbnsSocket;
     try {
-      final udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      const payload = [0x01];
-      for (int batch = 1; batch <= 254; batch += 32) {
-        final end = (batch + 31).clamp(1, 254);
-        for (int i = batch; i <= end; i++) {
-          final target = InternetAddress('$subnet.$i');
-          udp.send(payload, target, 137); // NetBIOS (Windows)
-          udp.send(payload, target, 5355); // LLMNR (Windows 10/11)
-          udp.send(payload, target, 5353); // mDNS (Apple/Android/Linux)
-          udp.send(payload, target, 1900); // SSDP
-        }
-        await Future.delayed(const Duration(milliseconds: 25));
-      }
-      await Future.delayed(const Duration(milliseconds: 250));
-      udp.close();
-    } catch (_) {}
+      nbnsSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      // حزمة استعلام NBSTAT القياسية (50 بايت)
+      final nbnsQuery = Uint8List.fromList([
+        0x13, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0x43, 0x4B, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x00, 0x00, 0x21,
+        0x00, 0x01
+      ]);
 
-    // 2. فحص سريع للمنافذ الشائعة بدفعات خفيفة (16 اتصالاً فقط في اللحظة)
+      nbnsSocket.listen((event) {
+        if (event == RawSocketEvent.read) {
+          final dg = nbnsSocket?.receive();
+          if (dg != null) {
+            final ip = dg.address.address;
+            final winName = _parseNetBiosName(dg.data);
+            found[ip] = {
+              'ip': ip,
+              'name': winName ?? 'كمبيوتر / لابتوب Windows',
+              'info': 'استجابة NetBIOS',
+              'isMe': ip == localIp,
+              'isRouter': ip.endsWith('.1'),
+              'isLaptop': true,
+            };
+          }
+        }
+      });
+
+      for (int i = 1; i <= 254; i++) {
+        final target = InternetAddress('$subnet.$i');
+        nbnsSocket.send(nbnsQuery, target, 137);
+        nbnsSocket.send(const [0x00], target, 5353);
+      }
+      await Future.delayed(const Duration(milliseconds: 500));
+    } catch (_) {
+    } finally {
+      nbnsSocket?.close();
+    }
+
+    // 2. فحص المنافذ الشائعة بدفعات خفيفة (16 اتصالاً في اللحظة لحماية المعالج)
     const ports = [80, 443, 445, 135, 139, 62078, 5353, 8080];
     const batchSize = 16;
     for (int start = 1; start <= 254; start += batchSize) {
@@ -186,7 +181,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
       for (int i = start; i <= end; i++) {
         final ip = '$subnet.$i';
-        if (aliveIps.containsKey(ip)) continue;
+        if (found.containsKey(ip)) continue;
 
         futures.add(() async {
           final sw = Stopwatch()..start();
@@ -195,11 +190,20 @@ class _ScannerScreenState extends State<ScannerScreen> {
               final socket = await Socket.connect(
                 ip,
                 port,
-                timeout: const Duration(milliseconds: 220),
+                timeout: const Duration(milliseconds: 240),
               );
               socket.destroy();
               sw.stop();
-              aliveIps[ip] = sw.elapsedMilliseconds;
+              found[ip] = {
+                'ip': ip,
+                'name': (port == 445 || port == 135 || port == 139)
+                    ? 'كمبيوتر / لابتوب'
+                    : 'جهاز متصل',
+                'info': '${sw.elapsedMilliseconds}ms',
+                'isMe': false,
+                'isRouter': false,
+                'isLaptop': port == 445 || port == 135 || port == 139,
+              };
               return;
             } on SocketException catch (e) {
               final code = e.osError?.errorCode;
@@ -208,7 +212,14 @@ class _ScannerScreenState extends State<ScannerScreen> {
                   e.message.contains('Connection refused') ||
                   e.message.contains('Connection reset')) {
                 sw.stop();
-                aliveIps[ip] = sw.elapsedMilliseconds;
+                found[ip] = {
+                  'ip': ip,
+                  'name': 'جهاز متصل',
+                  'info': '${sw.elapsedMilliseconds}ms',
+                  'isMe': false,
+                  'isRouter': false,
+                  'isLaptop': false,
+                };
                 return;
               }
             } catch (_) {}
@@ -218,8 +229,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       await Future.wait(futures);
     }
 
-    // 3. قراءة جدول ARP من نواة النظام (ip neigh + /proc/net/arp) لاصطياد الأجهزة الصامتة تماماً
-    final arpMap = <String, String>{};
+    // 3. قراءة جدول ARP (في الإصدارات التي تدعمه) لالتقاط أي جهاز صامت متبقٍ
     try {
       final res = await Process.run('ip', ['neigh', 'show']);
       if (res.exitCode == 0) {
@@ -228,101 +238,64 @@ class _ScannerScreenState extends State<ScannerScreen> {
           if (parts.length >= 5 &&
               !line.contains('FAILED') &&
               !line.contains('INCOMPLETE')) {
+            final ip = parts[0];
             final idx = parts.indexOf('lladdr');
-            if (idx != -1 && idx + 1 < parts.length) {
-              arpMap[parts[0]] = parts[idx + 1].toUpperCase();
+            final mac =
+                (idx != -1 && idx + 1 < parts.length) ? parts[idx + 1] : '';
+            if (ip.startsWith('$subnet.') && !found.containsKey(ip)) {
+              found[ip] = {
+                'ip': ip,
+                'name': 'جهاز صامت',
+                'info': mac.toUpperCase(),
+                'isMe': false,
+                'isRouter': ip.endsWith('.1'),
+                'isLaptop': false,
+              };
             }
           }
         }
       }
     } catch (_) {}
 
-    try {
-      final arpFile = File('/proc/net/arp');
-      if (await arpFile.exists()) {
-        final lines = await arpFile.readAsLines();
-        for (int i = 1; i < lines.length; i++) {
-          final parts = lines[i].trim().split(RegExp(r'\s+'));
-          if (parts.length >= 4 &&
-              parts[3] != '00:00:00:00:00:00' &&
-              parts[2] != '0x0') {
-            arpMap[parts[0]] = parts[3].toUpperCase();
-          }
-        }
-      }
-    } catch (_) {}
-
-    // دمج كل عنوان IP ظهر في جدول ARP مع نتائج الفحص
-    for (final ip in arpMap.keys) {
-      if (ip.startsWith('$subnet.') && !aliveIps.containsKey(ip)) {
-        aliveIps[ip] = 2;
-      }
-    }
-
-    // 4. تجهيز القائمة النهائية وأسماء الأجهزة
-    final results = >[];
-    for (final entry in aliveIps.entries) {
-      final ip = entry.key;
-      final mac = arpMap[ip] ?? '';
-      final vendor = _guessVendor(mac);
-      final isMe = ip == localIp;
-      final isRouter = ip.endsWith('.1');
-
-      String hostName = isRouter
-          ? 'الراوتر الرئيسي (Gateway)'
-          : (isMe
-              ? 'هاتفك الحالي'
-              : (vendor.isNotEmpty ? vendor : 'جهاز متصل (صامت)'));
-
-      if (!isMe && !isRouter) {
+    // 4. محاولة جلب الاسم العكسي من الراوتر (Reverse DNS)
+    final list = found.values.toList();
+    for (final item in list) {
+      if (item['isMe'] == true || item['isRouter'] == true) continue;
+      if (item['name'] == 'جهاز متصل' || item['name'] == 'جهاز صامت') {
         try {
-          final rev = await InternetAddress(ip)
+          final rev = await InternetAddress(item['ip'] as String)
               .reverse()
               .timeout(const Duration(milliseconds: 300));
-          if (rev.host != ip && rev.host.isNotEmpty) {
-            hostName = rev.host.split('.').first;
+          if (rev.host != item['ip'] && rev.host.isNotEmpty) {
+            item['name'] = rev.host.split('.').first;
           }
         } catch (_) {}
       }
-
-      results.add({
-        'ip': ip,
-        'name': hostName,
-        'mac': mac,
-        'vendor': vendor,
-        'isMe': isMe,
-        'isRouter': isRouter,
-        'pingMs': entry.value,
-      });
     }
 
-    results.sort((a, b) => int.parse((a['ip'] as String).split('.').last)
+    list.sort((a, b) => int.parse((a['ip'] as String).split('.').last)
         .compareTo(int.parse((b['ip'] as String).split('.').last)));
-    return results;
+    return list;
   }
 
   Future<void> _startScan() async {
     if (_isScanning) return;
-    setState(() {
-      _isScanning = true;
-      _progress = 0.25;
-    });
+    setState(() => _isScanning = true);
 
     final localIp = await _getLocalWifiIp();
     if (localIp == null) {
-      setState(() {
-        _isScanning = false;
-        _myIp = 'غير متصل بشبكة Wi-Fi';
-      });
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+          _myIp = 'غير متصل بشبكة Wi-Fi';
+        });
+      }
       return;
     }
 
-    setState(() {
-      _myIp = localIp;
-      _progress = 0.55;
-    });
+    if (mounted) setState(() => _myIp = localIp);
 
-    final rawList = await Isolate.run(() => _stealthScanWorker(localIp));
+    final rawList = await Isolate.run(() => _scanWorker(localIp));
 
     if (mounted) {
       setState(() {
@@ -330,15 +303,13 @@ class _ScannerScreenState extends State<ScannerScreen> {
             .map((e) => NetworkDevice(
                   ip: e['ip'] as String,
                   name: e['name'] as String,
-                  mac: e['mac'] as String,
-                  vendor: e['vendor'] as String,
+                  info: e['info'] as String,
                   isMe: e['isMe'] as bool,
                   isRouter: e['isRouter'] as bool,
-                  pingMs: e['pingMs'] as int,
+                  isLaptop: e['isLaptop'] as bool,
                 ))
             .toList();
         _isScanning = false;
-        _progress = 1.0;
       });
     }
   }
@@ -407,10 +378,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
       body: Column(
         children: [
           if (_isScanning)
-            LinearProgressIndicator(
-              value: _progress,
-              backgroundColor: const Color(0xFF1E293B),
-              color: const Color(0xFF38BDF8),
+            const LinearProgressIndicator(
+              backgroundColor: Color(0xFF1E293B),
+              color: Color(0xFF38BDF8),
             ),
           Container(
             width: double.infinity,
@@ -445,7 +415,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
                     itemBuilder: (context, index) {
                       final dev = _devices[index];
                       final displayName = _customNames[dev.ip] ?? dev.name;
-                      final isLaptop = dev.vendor.contains('لابتوب');
                       final accentColor = dev.isRouter
                           ? const Color(0xFF10B981)
                           : (dev.isMe
@@ -467,8 +436,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
                                   ? Icons.router
                                   : (dev.isMe
                                       ? Icons.smartphone
-                                      : (isLaptop
-                                          ? Icons.laptop_mac
+                                      : (dev.isLaptop
+                                          ? Icons.laptop
                                           : Icons.devices)),
                               color: accentColor,
                             ),
@@ -478,14 +447,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
                               overflow: TextOverflow.ellipsis,
                               style:
                                   const TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: Text(
-                            dev.mac.isNotEmpty
-                                ? '${dev.ip} • ${dev.mac}'
-                                : 'IP: ${dev.ip} • ${dev.pingMs}ms',
-                            maxLines: 1,
-                            style: const TextStyle(
-                                fontFamily: 'monospace', fontSize: 12),
-                          ),
+                          subtitle: Text('IP: ${dev.ip} • ${dev.info}',
+                              maxLines: 1,
+                              style: const TextStyle(
+                                  fontFamily: 'monospace', fontSize: 12)),
                           trailing: const Icon(Icons.edit,
                               size: 16, color: Colors.white38),
                         ),
