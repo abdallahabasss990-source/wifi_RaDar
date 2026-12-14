@@ -42,6 +42,8 @@ jobs:
           import java.io.BufferedReader
           import java.io.InputStreamReader
           import java.net.InetAddress
+          import java.util.ArrayList
+          import java.util.HashMap
 
           class MainActivity: FlutterActivity() {
               private var multicastLock: WifiManager.MulticastLock? = null
@@ -56,12 +58,12 @@ jobs:
 
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "wifi_radar/native").setMethodCallHandler { call, result ->
                       if (call.method == "nativeScan") {
-                          val subnet = call.argument<String>("subnet") ?: ""
+                          val subnet = call.argument("subnet") ?: ""
                           Thread {
-                              val found = mutableListOf>()
+                              val found = ArrayList<HashMap<String, String>>()
+                              val seenIps = HashSet<String>()
                               try {
-                                  // 1. استدعاء isReachable على مستوى نواة لينكس (يجبر النظام على إرسال ARP/ICMP)
-                                  val threads = mutableListOf<Thread>()
+                                  val threads = ArrayList<Thread>()
                                   for (i in 1..254) {
                                       val ip = "$subnet.$i"
                                       val t = Thread {
@@ -69,7 +71,14 @@ jobs:
                                               val addr = InetAddress.getByName(ip)
                                               if (addr.isReachable(350)) {
                                                   synchronized(found) {
-                                                      found.add(mapOf("ip" to ip, "host" to addr.canonicalHostName, "method" to "Kernel Reachable"))
+                                                      if (!seenIps.contains(ip)) {
+                                                          seenIps.add(ip)
+                                                          val item = HashMap<String, String>()
+                                                          item["ip"] = ip
+                                                          item["host"] = addr.canonicalHostName ?: ""
+                                                          item["method"] = "Kernel Reachable"
+                                                          found.add(item)
+                                                      }
                                                   }
                                               }
                                           } catch (_: Exception) {}
@@ -83,7 +92,6 @@ jobs:
                                   }
                                   threads.forEach { it.join() }
 
-                                  // 2. قراءة جدول الجيران بعد تحفيز النواة
                                   val proc = Runtime.getRuntime().exec("ip neigh show")
                                   val reader = BufferedReader(InputStreamReader(proc.inputStream))
                                   var line: String?
@@ -93,8 +101,13 @@ jobs:
                                           val ip = parts[0]
                                           val idx = parts.indexOf("lladdr")
                                           val mac = if (idx != -1 && idx + 1 < parts.size) parts[idx + 1].uppercase() else ""
-                                          if (ip.startsWith("$subnet.") && found.none { it["ip"] == ip }) {
-                                              found.add(mapOf("ip" to ip, "host" to mac, "method" to "ARP Table"))
+                                          if (ip.startsWith("$subnet.") && !seenIps.contains(ip)) {
+                                              seenIps.add(ip)
+                                              val item = HashMap<String, String>()
+                                              item["ip"] = ip
+                                              item["host"] = mac
+                                              item["method"] = "ARP Table"
+                                              found.add(item)
                                           }
                                       }
                                   }
