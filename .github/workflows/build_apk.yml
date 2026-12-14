@@ -24,7 +24,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Generate Android Platform Files & Native MulticastLock
+      - name: Generate Android Platform Files & Windows WSD Scanner
         run: |
           flutter create --platforms=android --org com.local --project-name wifi_radar .
           MANIFEST="android/app/src/main/AndroidManifest.xml"
@@ -39,11 +39,16 @@ jobs:
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
-          import java.io.BufferedReader
-          import java.io.InputStreamReader
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
           import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.SocketTimeoutException
           import java.util.ArrayList
           import java.util.HashMap
+          import java.util.HashSet
+          import java.util.UUID
 
           class MainActivity: FlutterActivity() {
               private var multicastLock: WifiManager.MulticastLock? = null
@@ -58,60 +63,114 @@ jobs:
 
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "wifi_radar/native").setMethodCallHandler { call, result ->
                       if (call.method == "nativeScan") {
-                          val subnet = call.argument("subnet") ?: ""
+                          val subnet = call.argument<String>("subnet") ?: ""
                           Thread {
                               val found = ArrayList<HashMap<String, String>>()
                               val seenIps = HashSet<String>()
+
+                              // 1. إرسال استعلام WS-Discovery (منفذ 3702) الخاص بويندوز 10/11 حتى في وضع Public
                               try {
-                                  val threads = ArrayList<Thread>()
+                                  val wsdSocket = DatagramSocket()
+                                  wsdSocket.soTimeout = 1200
+                                  val uuid = UUID.randomUUID().toString()
+                                  val probeXml = """<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsd="http://schemas.xmlsoap.org/ws/2005/04/discovery"><soap:Header><wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To><wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action><wsa:MessageID>urn:uuid:$uuid</wsa:MessageID></soap:Header><soap:Body><wsd:Probe/></soap:Body></soap:Envelope>""".toByteArray(Charsets.UTF_8)
+
+                                  val mcastAddr = InetAddress.getByName("239.255.255.250")
+                                  wsdSocket.send(DatagramPacket(probeXml, probeXml.size, mcastAddr, 3702))
+                                  // إرسال مباشر لكل عنوان في الشبكة الفرعية لضمان تجاوز حظر البث الجماعي
                                   for (i in 1..254) {
-                                      val ip = "$subnet.$i"
-                                      val t = Thread {
-                                          try {
-                                              val addr = InetAddress.getByName(ip)
-                                              if (addr.isReachable(350)) {
+                                      try {
+                                          wsdSocket.send(DatagramPacket(probeXml, probeXml.size, InetAddress.getByName("$subnet.$i"), 3702))
+                                      } catch (_: Exception) {}
+                                  }
+
+                                  val buf = ByteArray(4096)
+                                  val endTime = System.currentTimeMillis() + 1800
+                                  while (System.currentTimeMillis() < endTime) {
+                                      try {
+                                          val pkt = DatagramPacket(buf, buf.size)
+                                          wsdSocket.receive(pkt)
+                                          val ip = pkt.address.hostAddress ?: continue
+                                          if (ip.startsWith("$subnet.") && !seenIps.contains(ip)) {
+                                              seenIps.add(ip)
+                                              val item = HashMap<String, String>()
+                                              item["ip"] = ip
+                                              item["host"] = "كمبيوتر / لابتوب Windows"
+                                              item["method"] = "WSD (منفذ 3702)"
+                                              found.add(item)
+                                          }
+                                      } catch (_: SocketTimeoutException) {
+                                          break
+                                      } catch (_: Exception) {}
+                                  }
+                                  wsdSocket.close()
+                              } catch (_: Exception) {}
+
+                              // 2. فحص النواة ومنافذ ويندوز (5357 WSDAPI + 445 + 135)
+                              val threads = ArrayList<Thread>()
+                              val winPorts = intArrayOf(5357, 445, 135, 139, 80, 62078)
+                              for (i in 1..254) {
+                                  val ip = "$subnet.$i"
+                                  val t = Thread {
+                                      try {
+                                          val addr = InetAddress.getByName(ip)
+                                          if (addr.isReachable(300)) {
+                                              synchronized(found) {
+                                                  if (!seenIps.contains(ip)) {
+                                                      seenIps.add(ip)
+                                                      val item = HashMap<String, String>()
+                                                      item["ip"] = ip
+                                                      item["host"] = addr.canonicalHostName ?: ""
+                                                      item["method"] = "Kernel"
+                                                      found.add(item)
+                                                  }
+                                              }
+                                              return@Thread
+                                          }
+                                          for (port in winPorts) {
+                                              try {
+                                                  val s = Socket()
+                                                  s.connect(InetSocketAddress(ip, port), 160)
+                                                  s.close()
                                                   synchronized(found) {
                                                       if (!seenIps.contains(ip)) {
                                                           seenIps.add(ip)
                                                           val item = HashMap<String, String>()
                                                           item["ip"] = ip
-                                                          item["host"] = addr.canonicalHostName ?: ""
-                                                          item["method"] = "Kernel Reachable"
+                                                          item["host"] = if (port == 5357 || port == 445 || port == 135) "كمبيوتر / لابتوب" else ""
+                                                          item["method"] = "Port $port"
                                                           found.add(item)
                                                       }
                                                   }
+                                                  break
+                                              } catch (e: Exception) {
+                                                  val msg = e.message ?: ""
+                                                  if (msg.contains("ECONNREFUSED") || msg.contains("Connection refused")) {
+                                                      synchronized(found) {
+                                                          if (!seenIps.contains(ip)) {
+                                                              seenIps.add(ip)
+                                                              val item = HashMap<String, String>()
+                                                              item["ip"] = ip
+                                                              item["host"] = ""
+                                                              item["method"] = "Active Host"
+                                                              found.add(item)
+                                                          }
+                                                      }
+                                                      break
+                                                  }
                                               }
-                                          } catch (_: Exception) {}
-                                      }
-                                      threads.add(t)
-                                      t.start()
-                                      if (threads.size >= 40) {
-                                          threads.forEach { it.join() }
-                                          threads.clear()
-                                      }
-                                  }
-                                  threads.forEach { it.join() }
-
-                                  val proc = Runtime.getRuntime().exec("ip neigh show")
-                                  val reader = BufferedReader(InputStreamReader(proc.inputStream))
-                                  var line: String?
-                                  while (reader.readLine().also { line = it } != null) {
-                                      val parts = line!!.trim().split("\\s+".toRegex())
-                                      if (parts.size >= 5 && !line!!.contains("FAILED") && !line!!.contains("INCOMPLETE")) {
-                                          val ip = parts[0]
-                                          val idx = parts.indexOf("lladdr")
-                                          val mac = if (idx != -1 && idx + 1 < parts.size) parts[idx + 1].uppercase() else ""
-                                          if (ip.startsWith("$subnet.") && !seenIps.contains(ip)) {
-                                              seenIps.add(ip)
-                                              val item = HashMap<String, String>()
-                                              item["ip"] = ip
-                                              item["host"] = mac
-                                              item["method"] = "ARP Table"
-                                              found.add(item)
                                           }
-                                      }
+                                      } catch (_: Exception) {}
                                   }
-                              } catch (_: Exception) {}
+                                  threads.add(t)
+                                  t.start()
+                                  if (threads.size >= 45) {
+                                      threads.forEach { it.join() }
+                                      threads.clear()
+                                  }
+                              }
+                              threads.forEach { it.join() }
+
                               runOnUiThread { result.success(found) }
                           }.start()
                       } else {
