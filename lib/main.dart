@@ -109,7 +109,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
   }
 
   /// الفحص الشامل في خيط معزول (Isolate) لعدم استهلاك الرامات أو التأثير على الفريمات
-  static Future<List>> _scanWorker(String localIp) async {
+  static Future<List> _scanWorker(String localIp) async {
     final subnet = localIp.substring(0, localIp.lastIndexOf('.'));
     final found = <String, Map<String, dynamic>>{
       localIp: {
