@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 void main() {
   runApp(const WifiRadarApp());
@@ -54,6 +55,7 @@ class ScannerScreen extends StatefulWidget {
 }
 
 class _ScannerScreenState extends State<ScannerScreen> {
+  static const _nativeChannel = MethodChannel('wifi_radar/native');
   List<NetworkDevice> _devices = [];
   final Map<String, String> _customNames = {};
   bool _isScanning = false;
@@ -147,9 +149,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
     try {
       await Future.wait([
-        _multicastDiscovery(subnet, localIp, found),
-        _unicastScan(subnet, localIp, found),
-      ]).timeout(const Duration(seconds: 5));
+        _nativeKernelScan(subnet, localIp, found),
+        _multicastAndNbnsScan(subnet, localIp, found),
+      ]).timeout(const Duration(seconds: 6));
     } catch (_) {}
 
     final sortedList = found.values.toList()
@@ -164,76 +166,43 @@ class _ScannerScreenState extends State<ScannerScreen> {
     }
   }
 
-  /// البث الجماعي (SSDP + mDNS) الذي يرد عليه ويندوز تلقائياً حتى مع جدار الحماية
-  Future<void> _multicastDiscovery(
+  /// المحرك الأصلي لأندرويد (Kernel Reachable + ARP + MulticastLock)
+  Future<void> _nativeKernelScan(
       String subnet, String localIp, Map<String, NetworkDevice> found) async {
-    RawDatagramSocket? mSocket;
     try {
-      mSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      mSocket.broadcastEnabled = true;
-
-      mSocket.listen((event) {
-        if (event == RawSocketEvent.read) {
-          final dg = mSocket?.receive();
-          if (dg != null) {
-            final ip = dg.address.address;
-            if (ip.startsWith('$subnet.') &&
-                ip != localIp &&
-                !ip.endsWith('.1') &&
-                !found.containsKey(ip)) {
-              final text = String.fromCharCodes(dg.data);
-              final isWin = text.contains('Windows') ||
-                  text.contains('Microsoft') ||
-                  text.contains('UPnP');
-              found[ip] = NetworkDevice(
-                ip: ip,
-                name: isWin ? 'كمبيوتر / لابتوب Windows' : 'جهاز ذكي (Multicast)',
-                info: 'اكتشاف بث جماعي',
-                isMe: false,
-                isRouter: false,
-                isLaptop: isWin,
-              );
-            }
+      final List<dynamic>? res =
+          await _nativeChannel.invokeMethod('nativeScan', {'subnet': subnet});
+      if (res != null) {
+        for (final item in res) {
+          final map = Map<String, dynamic>.from(item as Map);
+          final ip = map['ip'] as String;
+          if (ip != localIp && !ip.endsWith('.1')) {
+            final host = (map['host'] ?? '').toString();
+            final method = (map['method'] ?? '').toString();
+            found[ip] = NetworkDevice(
+              ip: ip,
+              name: (host.isNotEmpty && host != ip && !host.contains(':'))
+                  ? host.split('.').first
+                  : 'جهاز مكتشف ($method)',
+              info: host.contains(':') ? 'MAC: $host' : method,
+              isMe: false,
+              isRouter: false,
+              isLaptop: true,
+            );
           }
         }
-      });
-
-      const ssdpPayload = 'M-SEARCH * HTTP/1.1\r\n'
-          'HOST: 239.255.255.250:1900\r\n'
-          'MAN: "ssdp:discover"\r\n'
-          'MX: 2\r\n'
-          'ST: ssdp:all\r\n\r\n';
-
-      final mdnsQuery = Uint8List.fromList([
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x09, 0x5f, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x73, 0x07, 0x5f,
-        0x64, 0x6e, 0x73, 0x2d, 0x73, 0x64, 0x04, 0x5f, 0x75, 0x64, 0x70, 0x05,
-        0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x00, 0x00, 0x0c, 0x00, 0x01
-      ]);
-
-      final ssdpAddr = InternetAddress('239.255.255.250');
-      final mdnsAddr = InternetAddress('224.0.0.251');
-      final broadcastAddr = InternetAddress('$subnet.255');
-
-      for (int k = 0; k < 3; k++) {
-        mSocket.send(ssdpPayload.codeUnits, ssdpAddr, 1900);
-        mSocket.send(mdnsQuery, mdnsAddr, 5353);
-        mSocket.send(ssdpPayload.codeUnits, broadcastAddr, 1900);
-        await Future.delayed(const Duration(milliseconds: 350));
       }
-      await Future.delayed(const Duration(milliseconds: 800));
-    } catch (_) {
-    } finally {
-      mSocket?.close();
-    }
+    } catch (_) {}
   }
 
-  /// الفحص المباشر للمنافذ واستعلام NetBIOS القياسي
-  Future<void> _unicastScan(
+  /// البث الجماعي و NetBIOS مع تفعيل MulticastLock
+  Future<void> _multicastAndNbnsScan(
       String subnet, String localIp, Map<String, NetworkDevice> found) async {
     RawDatagramSocket? udp;
     try {
       udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      udp.broadcastEnabled = true;
+
       final nbnsQuery = Uint8List.fromList([
         0x13, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x20, 0x43, 0x4B, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
@@ -242,17 +211,25 @@ class _ScannerScreenState extends State<ScannerScreen> {
         0x00, 0x01
       ]);
 
+      const ssdpPayload = 'M-SEARCH * HTTP/1.1\r\n'
+          'HOST: 239.255.255.250:1900\r\n'
+          'MAN: "ssdp:discover"\r\n'
+          'MX: 2\r\n'
+          'ST: ssdp:all\r\n\r\n';
+
       udp.listen((event) {
         if (event == RawSocketEvent.read) {
           final dg = udp?.receive();
           if (dg != null) {
             final ip = dg.address.address;
-            if (ip != localIp && !ip.endsWith('.1')) {
+            if (ip.startsWith('$subnet.') &&
+                ip != localIp &&
+                !ip.endsWith('.1')) {
               final winName = _parseNetBiosName(dg.data);
               found[ip] = NetworkDevice(
                 ip: ip,
                 name: winName ?? 'كمبيوتر / لابتوب Windows',
-                info: 'NetBIOS (منفذ 137)',
+                info: winName != null ? 'NetBIOS' : 'Multicast',
                 isMe: false,
                 isRouter: false,
                 isLaptop: true,
@@ -262,77 +239,15 @@ class _ScannerScreenState extends State<ScannerScreen> {
         }
       });
 
+      final ssdpAddr = InternetAddress('239.255.255.250');
+      udp.send(ssdpPayload.codeUnits, ssdpAddr, 1900);
       for (int i = 1; i <= 254; i++) {
         udp.send(nbnsQuery, InternetAddress('$subnet.$i'), 137);
       }
-      await Future.delayed(const Duration(milliseconds: 400));
+      await Future.delayed(const Duration(milliseconds: 900));
     } catch (_) {
     } finally {
       udp?.close();
-    }
-
-    const ports = [445, 135, 139, 80, 443, 62078, 5353, 8080, 3389, 5357];
-    const batchSize = 32;
-
-    for (int start = 1; start <= 254; start += batchSize) {
-      final end = (start + batchSize - 1).clamp(1, 254);
-      final futures = <Future<void>>[];
-
-      for (int i = start; i <= end; i++) {
-        final ip = '$subnet.$i';
-        if (found.containsKey(ip)) continue;
-
-        futures.add(() async {
-          final sw = Stopwatch()..start();
-          for (final port in ports) {
-            try {
-              final socket = await Socket.connect(
-                ip,
-                port,
-                timeout: const Duration(milliseconds: 200),
-              );
-              socket.destroy();
-              sw.stop();
-              final isWin =
-                  port == 445 || port == 135 || port == 3389 || port == 5357;
-              found[ip] = NetworkDevice(
-                ip: ip,
-                name: isWin ? 'كمبيوتر / لابتوب' : 'جهاز متصل',
-                info: '${sw.elapsedMilliseconds}ms (منفذ $port)',
-                isMe: false,
-                isRouter: false,
-                isLaptop: isWin,
-              );
-              return;
-            } on SocketException catch (e) {
-              final code = e.osError?.errorCode;
-              if (code == 111 ||
-                  code == 104 ||
-                  e.message.contains('Connection refused') ||
-                  e.message.contains('Connection reset')) {
-                sw.stop();
-                found[ip] = NetworkDevice(
-                  ip: ip,
-                  name: 'جهاز متصل',
-                  info: '${sw.elapsedMilliseconds}ms',
-                  isMe: false,
-                  isRouter: false,
-                  isLaptop: false,
-                );
-                return;
-              }
-            } catch (_) {}
-          }
-        }());
-      }
-      await Future.wait(futures);
-
-      if (mounted) {
-        final partial = found.values.toList()
-          ..sort((a, b) => int.parse(a.ip.split('.').last)
-              .compareTo(int.parse(b.ip.split('.').last)));
-        setState(() => _devices = partial);
-      }
     }
   }
 
