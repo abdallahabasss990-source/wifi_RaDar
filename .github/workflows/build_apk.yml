@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -24,10 +24,98 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Generate Android Platform Files & Permissions
+      - name: Generate Android Platform Files & Native MulticastLock
         run: |
-          flutter create --platforms=android --org com.local.wifiradar .
-          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"\/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          flutter create --platforms=android --org com.local --project-name wifi_radar .
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>\n    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>' $MANIFEST
+          
+          MAIN_KT=$(find android/app/src/main/kotlin -name "MainActivity.kt")
+          cat << 'EOF' > "$MAIN_KT"
+          package com.local.wifi_radar
+
+          import android.content.Context
+          import android.net.wifi.WifiManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.net.InetAddress
+
+          class MainActivity: FlutterActivity() {
+              private var multicastLock: WifiManager.MulticastLock? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  multicastLock = wifi.createMulticastLock("wifi_radar_lock").apply {
+                      setReferenceCounted(true)
+                      acquire()
+                  }
+
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "wifi_radar/native").setMethodCallHandler { call, result ->
+                      if (call.method == "nativeScan") {
+                          val subnet = call.argument<String>("subnet") ?: ""
+                          Thread {
+                              val found = mutableListOf>()
+                              try {
+                                  // 1. استدعاء isReachable على مستوى نواة لينكس (يجبر النظام على إرسال ARP/ICMP)
+                                  val threads = mutableListOf<Thread>()
+                                  for (i in 1..254) {
+                                      val ip = "$subnet.$i"
+                                      val t = Thread {
+                                          try {
+                                              val addr = InetAddress.getByName(ip)
+                                              if (addr.isReachable(350)) {
+                                                  synchronized(found) {
+                                                      found.add(mapOf("ip" to ip, "host" to addr.canonicalHostName, "method" to "Kernel Reachable"))
+                                                  }
+                                              }
+                                          } catch (_: Exception) {}
+                                      }
+                                      threads.add(t)
+                                      t.start()
+                                      if (threads.size >= 40) {
+                                          threads.forEach { it.join() }
+                                          threads.clear()
+                                      }
+                                  }
+                                  threads.forEach { it.join() }
+
+                                  // 2. قراءة جدول الجيران بعد تحفيز النواة
+                                  val proc = Runtime.getRuntime().exec("ip neigh show")
+                                  val reader = BufferedReader(InputStreamReader(proc.inputStream))
+                                  var line: String?
+                                  while (reader.readLine().also { line = it } != null) {
+                                      val parts = line!!.trim().split("\\s+".toRegex())
+                                      if (parts.size >= 5 && !line!!.contains("FAILED") && !line!!.contains("INCOMPLETE")) {
+                                          val ip = parts[0]
+                                          val idx = parts.indexOf("lladdr")
+                                          val mac = if (idx != -1 && idx + 1 < parts.size) parts[idx + 1].uppercase() else ""
+                                          if (ip.startsWith("$subnet.") && found.none { it["ip"] == ip }) {
+                                              found.add(mapOf("ip" to ip, "host" to mac, "method" to "ARP Table"))
+                                          }
+                                      }
+                                  }
+                              } catch (_: Exception) {}
+                              runOnUiThread { result.success(found) }
+                          }.start()
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  multicastLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Get Dependencies
+        run: flutter pub get
 
       - name: Build Release APK
         run: flutter build apk --release
